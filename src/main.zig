@@ -286,6 +286,9 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
                     }
                 }
             }
+        } else {
+            _ = try stdout.write("Torrent scan detected no integrity issue\n");
+            try stdout.flush();
         }
     }
 }
