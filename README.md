@@ -15,3 +15,7 @@ zig build -Doptimize=ReleaseFast
 - Cleanup the code
 - Better reporting of errors
 - Add BitTorrent v2 support
+
+# Credits
+- [zig-clap](https://github.com/Hejsil/zig-clap) Library used to parse command line arguments
+- [torrentcheck](https://sourceforge.net/projects/torrentcheck/) The original project on which torscan is based

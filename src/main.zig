@@ -40,8 +40,6 @@ pub fn main(init: std.process.Init) !void {
     defer res.deinit();
 
     if (res.args.help != 0) {
-        //try clap.usage(stdout_writer, clap.Help, &params);
-        //try clap.usageToFile(io, .stdout(), clap.Help, &params);
         try stdout_writer.print("{s}\n", .{params_string});
         try stdout_writer.flush();
     }
@@ -73,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
 
     try scan(allocator, arena, io, stdout_writer, stderr_writer, torrent_reader, directory);
 
-    try stdout_writer.flush(); // Don't forget to flush!
+    try stdout_writer.flush();
 }
 
 const ScanErrors = error {
@@ -194,21 +192,20 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
         var corruptChunks: std.ArrayList(usize) = .empty;
         defer corruptChunks.deinit(allocator);
         while (scanned_chunks < nbr_chunks) {
-            try read_next_chunk2(&scan_data);
+            const isChunkGood = try read_next_chunk2(&scan_data);
 
-            var out_buf: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
-            std.crypto.hash.Sha1.hash(scan_data.chunk_buf[0..scan_data.chunk_buf_len], &out_buf, .{});
-            const next_piece = pieces[scanned_chunks * 20 .. scanned_chunks * 20 + 20];
+            if (isChunkGood) {
+                var out_buf: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+                std.crypto.hash.Sha1.hash(scan_data.chunk_buf[0..scan_data.chunk_buf_len], &out_buf, .{});
+                const next_piece = pieces[scanned_chunks * 20 .. scanned_chunks * 20 + 20];
 
-           //try stderr.print("{x}|{x}\n", .{next_piece, out_buf});
-           //try stderr.flush();
-            if (!std.mem.eql(u8, next_piece, &out_buf)) {
-                scan_data.cur_file_good = false;
+                if (!std.mem.eql(u8, next_piece, &out_buf)) {
+                    scan_data.cur_file_good = false;
+                    try corruptChunks.append(allocator, scanned_chunks);
+                }
+            } else {
                 try corruptChunks.append(allocator, scanned_chunks);
             }
-            //const cur_file = scan_data.files.items[@intCast(scan_data.cur_file)];
-           //try stdout.print("\r{s} {s} | {}/{}", .{if (scan_data.cur_file_good) "OK" else "BAD", cur_file.name, scanned_chunks, std.math.ceil(divInt(cur_file.length, piece_length))});
-           //try stdout.flush();
 
             scanned_chunks += 1;
             try stdout.print("\rScanned {}/{} chunks", .{scanned_chunks, nbr_chunks});
@@ -242,7 +239,6 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
                 }
 
                 try stdout.print("Chunks {}-{}, which corresponds to files:\n", .{lower_range, upper_range});
-                //try stdout.print("Bytes {}-{}\n", .{lower_range * @as(usize, @intCast(piece_length)), upper_range * @as(usize, @intCast(piece_length))});
                 try stdout.flush();
 
                 const lower_range_byte: usize = lower_range * @as(usize, @intCast(piece_length));
@@ -293,36 +289,6 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
     }
 }
 
-fn read_next_chunk(scan_data: *ScanData) !void {
-    scan_data.chunk_buf_len = 0;
-    while (scan_data.chunk_buf_len < scan_data.piece_length) {
-        if (scan_data.cur_reader) |*reader| {
-            const read_from_file = try reader.interface.readSliceShort(scan_data.chunk_buf[scan_data.chunk_buf_len..@intCast(scan_data.piece_length)]);
-            scan_data.chunk_buf_len += read_from_file;
-
-            if (scan_data.chunk_buf_len < scan_data.piece_length) {
-                scan_data.cur_reader.?.file.close(scan_data.io);
-                scan_data.cur_reader = null;
-            }
-        } else {
-            scan_data.cur_file += 1;
-            scan_data.cur_file_good = true;
-            if (scan_data.cur_file == scan_data.files.items.len) {
-                break;
-            }
-            const next_file = scan_data.files.items[@intCast(scan_data.cur_file)];
-            //const file = try scan_data.directory.openFile(scan_data.io, next_file.name, .{});
-            scan_data.cur_reader = .{
-                .file = try scan_data.directory.openFile(scan_data.io, next_file.name, .{}),
-                .reader = undefined,
-                .interface = undefined,
-            };
-            scan_data.cur_reader.?.reader = scan_data.cur_reader.?.file.reader(scan_data.io, &scan_data.file_buf);
-            scan_data.cur_reader.?.interface = &scan_data.cur_reader.?.reader.interface;
-        }
-    }
-}
-
 fn open_next_file(scan_data: *ScanData) void {
     const file_path = scan_data.files.items[@intCast(scan_data.cur_file)].name;
     const file = scan_data.directory.openFile(scan_data.io, file_path, .{});
@@ -340,7 +306,7 @@ fn open_next_file(scan_data: *ScanData) void {
     }
 }
 
-fn read_next_chunk2(scan_data: *ScanData) !void {
+fn read_next_chunk2(scan_data: *ScanData) !bool {
     scan_data.chunk_buf_len = 0;
 
     if (scan_data.cur_file == -1) {
@@ -348,6 +314,7 @@ fn read_next_chunk2(scan_data: *ScanData) !void {
         open_next_file(scan_data);
     }
 
+    var isChunkKnownGood = true;
     var doneReading = false;
     while (!doneReading) {
         const file = scan_data.files.items[@intCast(scan_data.cur_file)];
@@ -355,7 +322,11 @@ fn read_next_chunk2(scan_data: *ScanData) !void {
             const read_from_file = try reader.interface.readSliceShort(scan_data.chunk_buf[scan_data.chunk_buf_len..@intCast(scan_data.piece_length)]);
             scan_data.chunk_buf_len += read_from_file;
             scan_data.cur_file_read += read_from_file;
+            if (read_from_file == 0) {
+                scan_data.cur_reader = null;
+            }
         } else {
+            isChunkKnownGood = false;
             const remaining_from_file = @as(usize, @intCast(file.length)) - scan_data.cur_file_read;
             const remaining_to_read = @min(remaining_from_file, @as(usize, @intCast(scan_data.piece_length)) - scan_data.chunk_buf_len);
             scan_data.cur_file_read += remaining_to_read;
@@ -375,4 +346,6 @@ fn read_next_chunk2(scan_data: *ScanData) !void {
             }
         }
     }
+
+    return isChunkKnownGood;
 }
