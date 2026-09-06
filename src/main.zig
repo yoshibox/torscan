@@ -76,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
 
 const ScanErrors = error {
     NonSupportedBTVersion,
+    NotATorrentFile,
 };
 
 const FileReader = struct {
@@ -100,30 +101,18 @@ const ScanData = struct {
     file_buf: [4096]u8,
 };
 
-fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer,torrent_file: *std.Io.Reader, directory: std.Io.Dir) !void {
-    const torrent_tree = try bencode.parse(torrent_file, arena);
-   //try stdout.print("{f}\n", .{torrent_tree});
-   //try stdout.flush();
+const TorrentFilesReturn = union(enum) {
+    files: std.ArrayList(File),
+    bt_version: i64,
+};
 
-    std.debug.assert(torrent_tree == .dictionary);
-
-    const tt = torrent_tree.dictionary;
-
-    const bt_version = tt.get("meta version");
-    std.log.debug("bt version: {any}", .{bt_version});
-
-    var file_list: std.ArrayList(File) = .empty;
-    defer file_list.deinit(allocator);
-
-    if (bt_version) |btver| { // BitTorrent v2
-        std.debug.assert(btver == .integer);
-        try stderr.print("Non supported BitTorrent version: {}\n", .{btver.integer});
-        try stderr.flush();
-        return ScanErrors.NonSupportedBTVersion;
+fn get_torrent_files(allocator: std.mem.Allocator, tt: *const bencode.DictType) !TorrentFilesReturn {
+    if (tt.get("meta version")) |btver| {
+        return .{ .bt_version = btver.integer };
     } else {
-        const info = tt.get("info").?.dictionary;
+        var file_list: std.ArrayList(File) = .empty;
 
-        const piece_length = info.get("piece length").?.integer;
+        const info = tt.get("info").?.dictionary;
 
         if (info.get("files")) |files| {
             for (files.list.items) |f| {
@@ -144,6 +133,7 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
                     byte_written += sub_path.len;
                     if (i < path_list.items.len - 1) {
                         path[byte_written] = '/';
+                        byte_written += 1;
                     }
                 }
                 try file_list.append(allocator, .{
@@ -155,8 +145,6 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
         } else {
             const length = info.get("length").?.integer;
             const name = info.get("name").?.byteString;
-            try stdout.print("{}|{s}\n", .{length, name});
-            try stdout.flush();
 
             try file_list.append(allocator, .{
                 .name = try allocator.dupe(u8, name),
@@ -164,128 +152,168 @@ fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdo
                 .corruptChunks = .empty,
             });
         }
-        defer {
-            for (file_list.items) |f| {
-                allocator.free(f.name);
-            }
+
+        return .{ .files = file_list };
+    }
+
+}
+
+fn scan(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer, torrent_file: *std.Io.Reader, directory: std.Io.Dir) !void {
+    const torrent_tree = try bencode.parse(torrent_file, arena);
+    if (!torrent_tree.is_torrent()) {
+        _ = try stderr.write("The torrent file might be corrupt or not a real torrent file");
+        try stderr.flush();
+        return ScanErrors.NotATorrentFile;
+    }
+
+    const tt = torrent_tree.dictionary;
+
+    const bt_version = tt.get("meta version");
+    std.log.debug("bt version: {any}", .{bt_version});
+
+    var file_list: std.ArrayList(File) = .empty;
+    defer file_list.deinit(allocator);
+
+    const torrent_file_return = try get_torrent_files(allocator, &tt);
+    switch (torrent_file_return) {
+        .bt_version => |btver| {
+            try stderr.print("Non supported BitTorrent version: {}\n", .{btver});
+            try stderr.flush();
+            return ScanErrors.NonSupportedBTVersion;
+        },
+        .files => |files| {
+            file_list = files;
         }
+    }
 
-        const pieces = info.get("pieces").?.byteString;
-        const nbr_chunks = @divExact(pieces.len, 20);
-        var scanned_chunks: usize = 0;
-        var scan_data: ScanData = .{
-            .pieces = pieces,
-            .piece_length = piece_length,
-            .files = file_list,
-            .directory = directory,
-            .io = io,
-            .cur_file = -1,
-            .cur_file_read = 0,
-            .cur_reader = null,
-            .cur_file_good = true,
-            .allocator = allocator,
-            .chunk_buf = try allocator.alloc(u8, @intCast(piece_length)),
-            .chunk_buf_len = 0,
-            .file_buf = undefined,
-        };
-        defer allocator.free(scan_data.chunk_buf);
-        var corruptChunks: std.ArrayList(usize) = .empty;
-        defer corruptChunks.deinit(allocator);
-        while (scanned_chunks < nbr_chunks) {
-            const isChunkGood = try read_next_chunk2(&scan_data);
+    defer {
+        for (file_list.items) |f| {
+            allocator.free(f.name);
+        }
+    }
 
-            if (isChunkGood) {
-                var out_buf: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
-                std.crypto.hash.Sha1.hash(scan_data.chunk_buf[0..scan_data.chunk_buf_len], &out_buf, .{});
-                const next_piece = pieces[scanned_chunks * 20 .. scanned_chunks * 20 + 20];
+    const info = tt.get("info").?.dictionary;
+    const piece_length = info.get("piece length").?.integer;
+    const pieces = info.get("pieces").?.byteString;
 
-                if (!std.mem.eql(u8, next_piece, &out_buf)) {
-                    scan_data.cur_file_good = false;
-                    try corruptChunks.append(allocator, scanned_chunks);
-                }
-            } else {
+    const nbr_chunks = @divExact(pieces.len, 20);
+    var scanned_chunks: usize = 0;
+    var scan_data: ScanData = .{
+        .pieces = pieces,
+        .piece_length = piece_length,
+        .files = file_list,
+        .directory = directory,
+        .io = io,
+        .cur_file = -1,
+        .cur_file_read = 0,
+        .cur_reader = null,
+        .cur_file_good = true,
+        .allocator = allocator,
+        .chunk_buf = try allocator.alloc(u8, @intCast(piece_length)),
+        .chunk_buf_len = 0,
+        .file_buf = undefined,
+    };
+    defer allocator.free(scan_data.chunk_buf);
+    var corruptChunks: std.ArrayList(usize) = .empty;
+    defer corruptChunks.deinit(allocator);
+    while (scanned_chunks < nbr_chunks) { // Main scan loop
+        const isChunkGood = try read_next_chunk2(&scan_data);
+
+        if (isChunkGood) {
+            var out_buf: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+            std.crypto.hash.Sha1.hash(scan_data.chunk_buf[0..scan_data.chunk_buf_len], &out_buf, .{});
+            const next_piece = pieces[scanned_chunks * 20 .. scanned_chunks * 20 + 20];
+
+            if (!std.mem.eql(u8, next_piece, &out_buf)) {
+                scan_data.cur_file_good = false;
                 try corruptChunks.append(allocator, scanned_chunks);
             }
-
-            scanned_chunks += 1;
-            try stdout.print("\rScanned {}/{} chunks", .{scanned_chunks, nbr_chunks});
-            try stdout.flush();
+        } else {
+            try corruptChunks.append(allocator, scanned_chunks);
         }
-        _ = try stdout.write("\n");
+
+        scanned_chunks += 1;
+        try stdout.print("\rScanned {}/{} chunks", .{scanned_chunks, nbr_chunks});
+        try stdout.flush();
+    }
+    _ = try stdout.write("\n");
+    try stdout.flush();
+
+    try compute_scan_results(stdout, file_list, corruptChunks, piece_length);
+}
+
+fn compute_scan_results(stdout: *std.Io.Writer, file_list: std.ArrayList(File), corruptChunks: std.ArrayList(usize), piece_length: i64) !void {
+    if (corruptChunks.items.len > 0) {
+        _ = try stdout.write("Some chunks are corrupt:\n");
         try stdout.flush();
 
-        if (corruptChunks.items.len > 0) {
-            _ = try stdout.write("Some chunks are corrupt:\n");
-            try stdout.flush();
+        var parsed_bytes: usize = 0;
+        var cur_file: usize = 0;
+        var cur_file_byte: usize = 0;
 
-            var parsed_bytes: usize = 0;
-            var cur_file: usize = 0;
-            var cur_file_byte: usize = 0;
+        var chunk_ind: usize = 0;
+        while (chunk_ind < corruptChunks.items.len) {
+            const lower_range = corruptChunks.items[chunk_ind]; // Inclusive
+            var upper_range = corruptChunks.items[chunk_ind]+1; // Exclusive
+            chunk_ind += 1;
 
-            var chunk_ind: usize = 0;
-            while (chunk_ind < corruptChunks.items.len) {
-                const lower_range = corruptChunks.items[chunk_ind]; // Inclusive
-                var upper_range = corruptChunks.items[chunk_ind]+1; // Exclusive
-                chunk_ind += 1;
-
-                for (chunk_ind..corruptChunks.items.len) |i| {
-                    chunk_ind = i;
-                    const chunk = corruptChunks.items[i];
-                    if (chunk == upper_range) {
-                        upper_range += 1;
-                    } else {
-                        break;
-                    }
-                }
-
-                try stdout.print("Chunks {}-{}, which corresponds to files:\n", .{lower_range, upper_range});
-                try stdout.flush();
-
-                const lower_range_byte: usize = lower_range * @as(usize, @intCast(piece_length));
-                const upper_range_byte: usize = upper_range * @as(usize, @intCast(piece_length));
-                // We "read" as much bytes as needed to go to the lower range
-                while (parsed_bytes < lower_range_byte) {
-                    const remaining = lower_range_byte - parsed_bytes;
-
-                    const file = file_list.items[cur_file];
-                    const remaining_file_bytes = @as(usize, @intCast(file.length)) - cur_file_byte;
-                    if (remaining < remaining_file_bytes) {
-                        cur_file_byte += remaining;
-                        parsed_bytes += remaining;
-                    } else {
-                        parsed_bytes += remaining_file_bytes;
-                        cur_file_byte = 0;
-                        cur_file += 1;
-                    }
-                }
-
-                while (parsed_bytes < upper_range_byte-1 and cur_file < file_list.items.len) { // We check cur_file because last chunk might be smaller
-                    const remaining = upper_range_byte - parsed_bytes;
-
-                    const file = file_list.items[cur_file];
-                    const remaining_file_bytes = @as(usize, @intCast(file.length)) - cur_file_byte;
-                    if (remaining < remaining_file_bytes) { // Remaining unread bytes for this file is bigger than the range of the corrupt chunk
-                        try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining});
-                        try stdout.flush();
-                        parsed_bytes += remaining;
-                        cur_file_byte += remaining;
-                    } else {
-                        if (cur_file_byte == 0) {
-                            try stdout.print("{s}: WHOLE FILE\n", .{file.name});
-                        } else {
-                            try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining});
-                        }
-                        try stdout.flush();
-                        parsed_bytes += remaining_file_bytes;
-                        cur_file_byte = 0;
-                        cur_file += 1;
-                    }
+            for (chunk_ind..corruptChunks.items.len) |i| {
+                chunk_ind = i;
+                const chunk = corruptChunks.items[i];
+                if (chunk == upper_range) {
+                    upper_range += 1;
+                } else {
+                    break;
                 }
             }
-        } else {
-            _ = try stdout.write("Torrent scan detected no integrity issue\n");
+
+            try stdout.print("Chunks {}-{}, which corresponds to files:\n", .{lower_range, upper_range});
             try stdout.flush();
+
+            const lower_range_byte: usize = lower_range * @as(usize, @intCast(piece_length));
+            const upper_range_byte: usize = upper_range * @as(usize, @intCast(piece_length));
+            // We "read" as much bytes as needed to go to the lower range
+            while (parsed_bytes < lower_range_byte) {
+                const remaining = lower_range_byte - parsed_bytes;
+
+                const file = file_list.items[cur_file];
+                const remaining_file_bytes = @as(usize, @intCast(file.length)) - cur_file_byte;
+                if (remaining < remaining_file_bytes) {
+                    cur_file_byte += remaining;
+                    parsed_bytes += remaining;
+                } else {
+                    parsed_bytes += remaining_file_bytes;
+                    cur_file_byte = 0;
+                    cur_file += 1;
+                }
+            }
+
+            while (parsed_bytes < upper_range_byte-1 and cur_file < file_list.items.len) { // We check cur_file because last chunk might be smaller
+                const remaining = upper_range_byte - parsed_bytes;
+
+                const file = file_list.items[cur_file];
+                const remaining_file_bytes = @as(usize, @intCast(file.length)) - cur_file_byte;
+                if (remaining < remaining_file_bytes) { // Remaining unread bytes for this file is bigger than the range of the corrupt chunk
+                    try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining});
+                    try stdout.flush();
+                    parsed_bytes += remaining;
+                    cur_file_byte += remaining;
+                } else {
+                    if (cur_file_byte == 0) {
+                        try stdout.print("{s}: WHOLE FILE\n", .{file.name});
+                    } else {
+                        try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining});
+                    }
+                    try stdout.flush();
+                    parsed_bytes += remaining_file_bytes;
+                    cur_file_byte = 0;
+                    cur_file += 1;
+                }
+            }
         }
+    } else {
+        _ = try stdout.write("Torrent scan detected no integrity issue\n");
+        try stdout.flush();
     }
 }
 

@@ -32,6 +32,17 @@ const BEncode = union(enum) {
         }
         try writer.flush();
     }
+
+    pub fn is_torrent(be: *const BEncode) bool {
+        if (be.* != .dictionary) {
+            return false;
+        }
+
+        // TODO: Check if it contains all the keys https://en.wikipedia.org/wiki/Torrent_file#File_structure
+
+
+        return true;
+    }
 };
 
 const ParseError = error {
