@@ -247,53 +247,53 @@ fn compute_scan_results(stdout: *std.Io.Writer, file_list: std.ArrayList(File), 
         _ = try stdout.write("Some chunks are corrupt:\n");
         try stdout.flush();
 
+        var cur_chunk: usize = 0;
         var parsed_bytes: usize = 0;
         var cur_file: usize = 0;
         var cur_file_byte: usize = 0;
+        while (cur_chunk < corruptChunks.items.len) {
+            const lower_range = corruptChunks.items[cur_chunk];
+            var upper_range = corruptChunks.items[cur_chunk]+1;
 
-        var chunk_ind: usize = 0;
-        while (chunk_ind < corruptChunks.items.len) {
-            const lower_range = corruptChunks.items[chunk_ind]; // Inclusive
-            var upper_range = corruptChunks.items[chunk_ind]+1; // Exclusive
-            chunk_ind += 1;
-
-            for (chunk_ind..corruptChunks.items.len) |i| {
-                chunk_ind = i;
-                const chunk = corruptChunks.items[i];
-                if (chunk == upper_range) {
-                    upper_range += 1;
-                } else {
-                    break;
-                }
+            cur_chunk += 1;
+            while (cur_chunk < corruptChunks.items.len and upper_range == corruptChunks.items[cur_chunk]) {
+                cur_chunk += 1;
+                upper_range += 1;
             }
 
             try stdout.print("Chunks {}-{}, which corresponds to files:\n", .{lower_range, upper_range});
             try stdout.flush();
 
-            const lower_range_byte: usize = lower_range * @as(usize, @intCast(piece_length));
-            const upper_range_byte: usize = upper_range * @as(usize, @intCast(piece_length));
-            // We "read" as much bytes as needed to go to the lower range
-            while (parsed_bytes < lower_range_byte) {
+            const lower_range_byte = lower_range * @as(usize, @intCast(piece_length));
+            const upper_range_byte = upper_range * @as(usize, @intCast(piece_length));
+            while (parsed_bytes < lower_range_byte) { // Advance to current byte for this range
                 const remaining = lower_range_byte - parsed_bytes;
 
                 const file = file_list.items[cur_file];
-                const remaining_file_bytes = @as(usize, @intCast(file.length)) - cur_file_byte;
-                if (remaining < remaining_file_bytes) {
+                const remaining_bytes_in_file = @as(usize, @intCast(file.length)) - cur_file_byte;
+                if (remaining <= remaining_bytes_in_file) {
                     cur_file_byte += remaining;
                     parsed_bytes += remaining;
                 } else {
-                    parsed_bytes += remaining_file_bytes;
+                    parsed_bytes += remaining_bytes_in_file;
                     cur_file_byte = 0;
                     cur_file += 1;
                 }
             }
 
-            while (parsed_bytes < upper_range_byte-1 and cur_file < file_list.items.len) { // We check cur_file because last chunk might be smaller
+            while (parsed_bytes < upper_range_byte) {
                 const remaining = upper_range_byte - parsed_bytes;
 
+                if (cur_file >= file_list.items.len) {
+                    if (remaining < piece_length) { // Only possible if the chunk had to be padded
+                        break;
+                    } else {
+                        @panic("Error in the corrupt chunk algorithm");
+                    }
+                }
                 const file = file_list.items[cur_file];
-                const remaining_file_bytes = @as(usize, @intCast(file.length)) - cur_file_byte;
-                if (remaining < remaining_file_bytes) { // Remaining unread bytes for this file is bigger than the range of the corrupt chunk
+                const remaining_bytes_in_file = @as(usize, @intCast(file.length)) - cur_file_byte;
+                if (remaining <= remaining_bytes_in_file) {
                     try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining});
                     try stdout.flush();
                     parsed_bytes += remaining;
@@ -302,10 +302,10 @@ fn compute_scan_results(stdout: *std.Io.Writer, file_list: std.ArrayList(File), 
                     if (cur_file_byte == 0) {
                         try stdout.print("{s}: WHOLE FILE\n", .{file.name});
                     } else {
-                        try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining});
+                        try stdout.print("{s}: {}-{}\n", .{file.name, cur_file_byte, cur_file_byte+remaining_bytes_in_file});
                     }
                     try stdout.flush();
-                    parsed_bytes += remaining_file_bytes;
+                    parsed_bytes += remaining_bytes_in_file;
                     cur_file_byte = 0;
                     cur_file += 1;
                 }
