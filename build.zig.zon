@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .clap = .{
-            .url = "https://github.com/Hejsil/zig-clap/archive/refs/tags/0.12.0.tar.gz",
-            .hash = "clap-0.12.0-oBajB7foAQDqlSwaSG5g0yq7xGbQARUsBk5T64gAOqP5",
+            .url = "https://github.com/Hejsil/zig-clap/archive/refs/tags/0.13.0.tar.gz",
+            .hash = "clap-0.13.0-oBajB4XpAQDFFwkiIozDJLhwuw9fNbXmKCDt9auWzzWr",
         },
     },
     .paths = .{

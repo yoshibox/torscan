@@ -2,7 +2,7 @@
 An offline torrent integrity checker based on [torrentcheck](https://sourceforge.net/projects/torrentcheck/) that will tell you if your files are corrupted and which range of bytes is actually corrupted.
 
 # How to use
-## 1. Compile (with zig 0.16)
+## 1. Compile (with zig 0.17)
 ```
 git clone https://github.com/yoshibox/torscan
 cd torscan
